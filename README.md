@@ -3,7 +3,7 @@
 Shared strict oxlint layer: Effect correctness,
 antipattern and effectNative presets, then Ultracite anti-slop 8.0.1.
 The spacing rule stays off because oxfmt owns layout.
-Four rules from `@interfere/landmines` 0.1.0 guard test sleeps and signals.
+Four rules from `@interfere/landmines` 0.3.1 guard test sleeps and signals.
 
 ## Install
 
@@ -78,49 +78,46 @@ the rule fires on `.ts` and `.tsx` test files through the real CLI.
 
 ## Sleep and signal guards
 
-The preset turns on four rules from `@interfere/landmines` 0.1.0 at error.
+The preset turns on four rules from `@interfere/landmines` 0.3.1 at error.
 The package installs with this one; a consumer adds nothing.
 
-| Rule                                   | Reports                                                                                               |
-| -------------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| `landmines-testing/no-fixed-sleep`     | an awaited real-time sleep in a test or hook body                                                     |
-| `landmines-testing/no-unsignaled-poll` | `expect.poll` or `vi.waitFor` on a collection's `length` or `size`; `vi.waitFor` on a spy             |
-| `landmines-testing/strict-msw`         | an MSW server or worker started without an inline `onUnhandledRequest` set to `"error"` or a function |
-| `landmines-structure/package-exports`  | a `package.json` export such as `"./*": "./src/*.ts"`                                                 |
+| Rule                           | Reports                                                                                                                                              |
+| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `landmines/no-fixed-sleep`     | an awaited real-time sleep in a test or hook body, at a same-file helper's call site, or in a block-body or `function` timer callback                |
+| `landmines/no-unsignaled-poll` | `expect.poll` or `vi.waitFor`/`vi.waitUntil` on a request recorder or spy; a negated `expect.poll` chain; a test loop awaited until a clock deadline |
+| `landmines/strict-msw`         | an MSW server or worker started without every inline unhandled option set to `"error"` or a function                                                 |
+| `landmines/package-exports`    | a `package.json` export such as `"./*": "./src/*.ts"`                                                                                                |
 
-A sleep is `await new Promise((resolve) => setTimeout(resolve, ms))`, a named
-`setTimeout` import from `node:timers/promises`, the global `scheduler.wait`
-or `Bun.sleep`. Await the operation or an event, or move time with
-`vi.useFakeTimers()`.
+A sleep is `await new Promise((resolve) => setTimeout(resolve, ms))`, a named,
+namespace or renamed import of `node:timers/promises`, the global
+`scheduler.wait` or `Bun.sleep`. Playwright's `waitForTimeout` and
+`waitForLoadState("networkidle")` report too. Await the operation or an event,
+or move time with `vi.useFakeTimers()`.
 
 The sleep rule does not report:
 
-- a sleep inside a helper function, such as `await sleep(50)`;
-- a timer callback with a block body, such as
-  `setTimeout(() => { resolve(); }, 50)`;
-- a `function` timer callback;
-- any file that calls `vi.useFakeTimers()`, real sleeps included;
 - a test or hook under another name, such as `import { test as check }` or
   `vt.test` from a namespace import;
-- a timer from a namespace import of `node:timers/promises`, such as
-  `timers.setTimeout(50)`, or a renamed `scheduler` import.
+- a sleep inside a helper function imported from another file;
+- any file that calls `vi.useFakeTimers()` or `jest.useFakeTimers()`, real
+  sleeps included.
 
 The pinned version also has these limits:
 
-- The sleep rule knows a fake clock only as `vi.useFakeTimers()`. With
-  `import { vi as clock }` it reports a sleep that the fake clock moves.
-- The poll rule does not report `expect.poll(() => spy).toHaveBeenCalled()`.
-  It reports the same check written with `vi.waitFor`.
-- The MSW rule reads only an object written in the start call. It accepts
-  `onUnhandledRequest: "error"` and any function value, a callback that does
-  nothing included. It reports a quoted key, `{ "onUnhandledRequest": "error" }`,
-  and options passed in a variable, although both are strict. It does not
-  report a later spread that replaces the option. It does not see a start on
-  a server or worker imported from another file.
+- The sleep rule knows a fake clock only as `vi.useFakeTimers()` or
+  `jest.useFakeTimers()`. With `import { vi as clock }` it reports a sleep
+  that the fake clock moves.
+- The MSW rule reads only an object written in the start call. It accepts any
+  function value, a callback that does nothing included. It accepts
+  `{ onUnhandledFrame: "error" }` alone, whatever the msw major. It reports
+  options passed in a variable, although both are strict. It does not report
+  a later spread that replaces the option. It does not see a start on a
+  server or worker imported from another file.
 
-Every other landmines rule stays off. `no-test-doubles` bans fakes the fleet
-test policy allows, `no-flake-masking` bans every raised timeout, and the
-comment, return-type and file-layout rules are not fleet policy.
+The plugin carries 34 rules; every other one stays off. `no-test-doubles`
+bans fakes the fleet test policy allows, `no-flake-masking` bans every raised
+timeout, and the comment, return-type, file-layout and shared-signal rules
+are outside the preset's four.
 `tests/landmines.test.mjs` proves each pinned rule through the real CLI and
 fails when a blind spot closes or another landmines rule turns on.
 
@@ -128,7 +125,7 @@ To keep existing sleeps in a file, restate the rule in the consumer config
 with a path and a count. The rule then fails when the count drops:
 
 ```jsonc
-"landmines-testing/no-fixed-sleep": ["error", { "allow": { "test/slow.test.ts": 2 } }]
+"landmines/no-fixed-sleep": ["error", { "allow": { "test/slow.test.ts": 2 } }]
 ```
 
 The path matches the end of a file path, so `test/slow.test.ts` also covers

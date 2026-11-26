@@ -14,22 +14,25 @@ const oxlint = join(root, "node_modules/.bin/oxlint");
 
 // R2: consumers read these four diagnostics. Every other landmines rule is off.
 const pinned = {
-  "landmines-testing/no-fixed-sleep": "landmines-testing(no-fixed-sleep)",
-  "landmines-testing/no-unsignaled-poll": "landmines-testing(no-unsignaled-poll)",
-  "landmines-testing/strict-msw": "landmines-testing(strict-msw)",
-  "landmines-structure/package-exports": "landmines-structure(package-exports)",
+  "landmines/no-fixed-sleep": "landmines(no-fixed-sleep)",
+  "landmines/no-unsignaled-poll": "landmines(no-unsignaled-poll)",
+  "landmines/strict-msw": "landmines(strict-msw)",
+  "landmines/package-exports": "landmines(package-exports)",
 };
-const sleepCode = pinned["landmines-testing/no-fixed-sleep"];
-const pollCode = pinned["landmines-testing/no-unsignaled-poll"];
-const mswCode = pinned["landmines-testing/strict-msw"];
-const exportsCode = pinned["landmines-structure/package-exports"];
+const sleepCode = pinned["landmines/no-fixed-sleep"];
+const pollCode = pinned["landmines/no-unsignaled-poll"];
+const mswCode = pinned["landmines/strict-msw"];
+const exportsCode = pinned["landmines/package-exports"];
 
 const header = [
   'import { setTimeout as nodeSleep } from "node:timers/promises";',
+  'import * as timers from "node:timers/promises";',
+  'import { scheduler as later } from "node:timers/promises";',
   'import { beforeEach, expect, test, vi } from "vitest";',
   "declare function operation(): Promise<number>;",
   "declare const emitter: { once(name: string, done: (value: unknown) => void): void };",
   "declare const requests: string[];",
+  "declare const page: { waitForTimeout(ms: number): Promise<void>; waitForLoadState(state: string): Promise<void> };",
 ];
 
 // Each row is one statement on one line; `true` marks a line the rule must report.
@@ -44,7 +47,9 @@ const sleeps = [
     'test("c", async () => { await new Promise<void>((done) => globalThis.setTimeout(() => done(), 50)); });',
   ],
   [true, 'test("d", async () => { await nodeSleep(50); });'],
+  [true, 'test("timers", async () => { await timers.setTimeout(50); });'],
   [true, "beforeEach(async () => { await scheduler.wait(10); });"],
+  [true, 'test("later", async () => { await later.wait(50); });'],
   [false, 'test("e", async () => { expect(await operation()).toBe(1); });'],
   [
     false,
@@ -54,6 +59,14 @@ const sleeps = [
     false,
     'test("g", async () => { const timer = setTimeout(() => {}, 10); await operation(); clearTimeout(timer); });',
   ],
+  [false, "const helper = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));"],
+  [true, 'test("h", async () => { await helper(50); });'],
+  [
+    true,
+    'test("i", async () => { await new Promise<void>((resolve) => setTimeout(function () { resolve(); }, 50)); });',
+  ],
+  [true, 'test("pw", async () => { await page.waitForTimeout(100); });'],
+  [true, 'test("pw-state", async () => { await page.waitForLoadState("networkidle"); });'],
 ];
 
 function source(rows) {
@@ -92,7 +105,15 @@ function lint(files, support = {}, configure = (config) => config) {
     );
     assert.ifError(result.error);
     assert.equal(result.signal, null, result.stderr);
-    const report = JSON.parse(result.stdout);
+    let report;
+    try {
+      report = JSON.parse(result.stdout);
+    } catch {
+      throw new assert.AssertionError({
+        message: "oxlint did not emit a JSON report",
+        actual: result.stdout.slice(0, 200),
+      });
+    }
     assert.equal(report.number_of_files, Object.keys(files).length, result.stdout);
     return report.diagnostics;
   } finally {
@@ -118,7 +139,7 @@ function lines(diagnostics, filename, code, message) {
 
 function landminesCodes(diagnostics) {
   return [
-    ...new Set(diagnostics.map((d) => d.code).filter((code) => code.startsWith("landmines-"))),
+    ...new Set(diagnostics.map((d) => d.code).filter((code) => code.startsWith("landmines("))),
   ];
 }
 
@@ -128,25 +149,30 @@ test("shared preset pins four landmines rules at error and enables no other", ()
   }
   assert.deepEqual(
     Object.keys(shared.rules)
-      .filter((rule) => rule.startsWith("landmines-"))
+      .filter((rule) => rule.startsWith("landmines/"))
       .toSorted(),
     Object.keys(pinned).toSorted(),
   );
   assert.deepEqual(
     shared.jsPlugins.map((plugin) => plugin.name),
-    ["landmines-testing", "landmines-structure"],
+    ["landmines"],
   );
   for (const plugin of shared.jsPlugins) {
     assert.ok(isAbsolute(plugin.specifier), `${plugin.name} must load from an absolute path`);
     assert.ok(existsSync(plugin.specifier), `${plugin.name} must resolve to an installed file`);
-    assert.match(plugin.specifier, /@interfere\/landmines\/dist\/(testing|structure)\.mjs$/);
+    assert.match(plugin.specifier, /@interfere\/landmines\/dist\/plugin\.mjs$/);
   }
 });
 
 test("a fixed real-time sleep in a test or hook is an error; awaited work is not", () => {
   const diagnostics = lint({ "sleep.test.ts": source(sleeps) });
   assert.deepEqual(
-    lines(diagnostics, "sleep.test.ts", sleepCode, /Replace this fixed sleep with a signal/),
+    lines(
+      diagnostics,
+      "sleep.test.ts",
+      sleepCode,
+      /Replace this (?:fixed sleep with a signal|timed Playwright wait)/,
+    ),
     flaggedLines(sleeps),
   );
   assert.deepEqual(landminesCodes(diagnostics), [sleepCode]);
@@ -154,53 +180,54 @@ test("a fixed real-time sleep in a test or hook is an error; awaited work is not
 
 test("negative control: a test file with no sleep gets no landmines report", () => {
   const clean = sleeps.filter(([flagged]) => !flagged);
-  assert.equal(clean.length, 3, "negative fixture keeps every allowed wait");
+  assert.equal(clean.length, 4, "negative fixture keeps every allowed wait");
   const diagnostics = lint({ "clean.test.ts": source(clean) });
   assert.deepEqual(landminesCodes(diagnostics), []);
 });
 
-// Accepted risk, listed in the README. If a landmines upgrade starts to see
-// one of these shapes, this test fails so the README stops understating it.
+// The shapes the pinned rule still cannot see, and the visible control around
+// them. If a landmines upgrade starts to see one of these, this test fails so
+// the README stops understating it.
 test("README blind spots match what the sleep rule cannot see", () => {
   const blind = [
-    "const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));",
-    'test("helper", async () => { await sleep(50); });',
-    'test("block", async () => { await new Promise<void>((resolve) => setTimeout(() => { resolve(); }, 50)); });',
-    'test("function", async () => { await new Promise<void>((resolve) => setTimeout(function () { resolve(); }, 50)); });',
     'import { test as check } from "vitest";',
     'import * as vt from "vitest";',
-    'import * as timers from "node:timers/promises";',
-    'import { scheduler as later } from "node:timers/promises";',
     'check("renamed", async () => { await new Promise((resolve) => setTimeout(resolve, 50)); });',
     'vt.test("namespace", async () => { await new Promise((resolve) => setTimeout(resolve, 50)); });',
-    'test("timers", async () => { await timers.setTimeout(50); });',
-    'test("later", async () => { await later.wait(50); });',
   ];
   const readme = readmeProse();
   for (const shape of [
-    "a sleep inside a helper function",
-    "a timer callback with a block body",
-    "a `function` timer callback",
-    "any file that calls `vi.useFakeTimers()`",
     "a test or hook under another name",
-    "a timer from a namespace import of `node:timers/promises`",
-    "a renamed `scheduler` import",
+    "a sleep inside a helper function imported from another file",
+    "any file that calls `vi.useFakeTimers()`",
     "With `import { vi as clock }` it reports a sleep that the fake clock moves",
   ]) {
     assert.ok(readme.includes(shape), `README must list the blind spot: ${shape}`);
   }
   const visible =
     'test("seen", async () => { await new Promise((resolve) => setTimeout(resolve, 50)); });';
-  const diagnostics = lint({
-    "blind.test.ts": [...header, ...blind, visible, ""].join("\n"),
-    "fake-timers.test.ts": [...header, "vi.useFakeTimers();", visible, ""].join("\n"),
-    "renamed-clock.test.ts": [
-      'import { test, vi as clock } from "vitest";',
-      "clock.useFakeTimers();",
-      visible,
-      "",
-    ].join("\n"),
-  });
+  const diagnostics = lint(
+    {
+      "blind.test.ts": [...header, ...blind, visible, ""].join("\n"),
+      "fake-timers.test.ts": [...header, "vi.useFakeTimers();", visible, ""].join("\n"),
+      "renamed-clock.test.ts": [
+        'import { test, vi as clock } from "vitest";',
+        "clock.useFakeTimers();",
+        visible,
+        "",
+      ].join("\n"),
+      "cross-file.test.ts": [
+        'import { test } from "vitest";',
+        'import { sleep } from "./sleep-helper.js";',
+        'test("helpers", async () => { await sleep(50); });',
+        "",
+      ].join("\n"),
+    },
+    {
+      "sleep-helper.ts":
+        "export const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));\n",
+    },
+  );
   assert.deepEqual(
     lines(diagnostics, "blind.test.ts", sleepCode, /fixed sleep/),
     [header.length + blind.length + 1],
@@ -212,6 +239,11 @@ test("README blind spots match what the sleep rule cannot see", () => {
     [3],
     "a fake clock under another name does not exempt the file",
   );
+  assert.deepEqual(
+    lines(diagnostics, "cross-file.test.ts", sleepCode, /fixed sleep/),
+    [],
+    "a helper imported from another file is not followed",
+  );
 });
 
 // Each row is one statement on one line; `true` marks a line the rule must report.
@@ -221,12 +253,15 @@ const mswStarts = [
   [true, "server.listen();"],
   [false, 'server.listen({ onUnhandledRequest: "error" });'],
   [true, 'server.listen({ onUnhandledRequest: "warn" });'],
-  [true, 'server.listen({ "onUnhandledRequest": "error" });'],
-  [true, 'await worker.start({ "onUnhandledRequest": "error" });'],
+  [false, 'server.listen({ "onUnhandledRequest": "error" });'],
+  [false, 'await worker.start({ "onUnhandledRequest": "error" });'],
   [true, "server.listen(strictOptions);"],
   [false, "server.listen({ onUnhandledRequest: () => {} });"],
   [false, "await worker.start({ onUnhandledRequest: () => {} });"],
   [false, 'server.listen({ onUnhandledRequest: "error", ...lenientOptions });'],
+  [false, 'server.listen({ onUnhandledFrame: "error" });'],
+  [true, 'server.listen({ onUnhandledFrame: "error", onUnhandledRequest: "bypass" });'],
+  [true, 'server.listen({ onUnhandledRequest: "bypass", onUnhandledFrame: "error" });'],
 ];
 
 const polls = [
@@ -235,8 +270,14 @@ const polls = [
     true,
     'test("waited", async () => { await vi.waitFor(() => expect(spy).toHaveBeenCalled()); });',
   ],
-  [false, 'test("polled", async () => { await expect.poll(() => spy).toHaveBeenCalled(); });'],
+  [true, 'test("polled", async () => { await expect.poll(() => spy).toHaveBeenCalled(); });'],
   [false, 'test("state", async () => { await expect.poll(() => document.title).toBe("ready"); });'],
+  [true, 'test("until", async () => { await vi.waitUntil(() => requests.length > 0); });'],
+  [true, 'test("negated", async () => { await expect.poll(() => spy).not.toHaveBeenCalled(); });'],
+  [
+    true,
+    'test("loop", async () => { const deadline = Date.now() + 100; while (Date.now() < deadline) { if (spy.callCount > 0) break; await Promise.resolve(); } });',
+  ],
 ];
 
 test("signal guards: a lenient MSW start and a poll on recorder state are errors", () => {
@@ -255,11 +296,10 @@ test("signal guards: a lenient MSW start and a poll on recorder state are errors
   const readme = readmeProse();
   for (const limit of [
     "any function value, a callback that does nothing included",
-    'It reports a quoted key, `{ "onUnhandledRequest": "error" }`',
     "options passed in a variable, although both are strict",
     "It does not report a later spread that replaces the option",
     "It does not see a start on a server or worker imported from another file",
-    "The poll rule does not report `expect.poll(() => spy).toHaveBeenCalled()`",
+    'It accepts `{ onUnhandledFrame: "error" }` alone, whatever the msw major',
   ]) {
     assert.ok(readme.includes(limit), `README must state the limit: ${limit}`);
   }
@@ -267,6 +307,13 @@ test("signal guards: a lenient MSW start and a poll on recorder state are errors
     {
       "network.test.ts": text(mswHeader, mswStarts),
       "poll.test.ts": text(pollHeader, polls),
+      "ns.test.ts": [
+        'import * as msw from "msw/node";',
+        "const nsServer = msw.setupServer();",
+        'nsServer.listen({ onUnhandledRequest: "error" });',
+        'nsServer.listen({ onUnhandledRequest: "bypass" });',
+        "",
+      ].join("\n"),
       "imported.test.ts": [
         'import { server } from "./mocks/server";',
         'server.listen({ onUnhandledRequest: "bypass" });',
@@ -284,11 +331,16 @@ test("signal guards: a lenient MSW start and a poll on recorder state are errors
     "the pinned rule does not follow an import to the server",
   );
   assert.deepEqual(
-    lines(diagnostics, "network.test.ts", mswCode, /onUnhandledRequest: "error"/),
+    lines(diagnostics, "network.test.ts", mswCode, /Start MSW with/),
     reported(mswHeader, mswStarts),
   );
   assert.deepEqual(
-    lines(diagnostics, "poll.test.ts", pollCode, /Await a signal instead of polling/),
+    lines(diagnostics, "ns.test.ts", mswCode, /Start MSW with/),
+    [4],
+    "a namespace-imported setupServer is read, and a lenient start through it reports",
+  );
+  assert.deepEqual(
+    lines(diagnostics, "poll.test.ts", pollCode, /Await a signal instead of/),
     reported(pollHeader, polls),
   );
   assert.deepEqual(landminesCodes(diagnostics).toSorted(), [mswCode, pollCode].toSorted());
@@ -320,7 +372,7 @@ test("a consumer allowance covers exactly its count and fails when the file impr
   const allowTwo = (config) => {
     const anchor = "extends: [shared],";
     assert.equal(config.split(anchor).length, 2, "README config must extend the preset once");
-    const rule = '"landmines-testing/no-fixed-sleep": ["error", { allow: { "kept.test.ts": 2 } }]';
+    const rule = '"landmines/no-fixed-sleep": ["error", { allow: { "kept.test.ts": 2 } }]';
     return config.replace(anchor, `${anchor}\n  rules: { ${rule} },`);
   };
   const run = (count) =>
@@ -345,9 +397,9 @@ test("a consumer allowance covers exactly its count and fails when the file impr
   );
 });
 
-// The plugins that hold the four pinned rules also hold these. The preset
-// leaves them off on purpose: they ban fakes the fleet policy allows, or
-// they are layout and timeout rules with hundreds of existing hits.
+// The one `landmines` plugin holds 34 rules; the preset pins four. The rest
+// report nothing on shapes they would flag: fakes the fleet policy allows,
+// retries, raised timeouts, plain comments and a shared AbortController.
 test("landmines rules the preset leaves off report nothing", () => {
   const off = [
     'import { expect, test, vi } from "vitest";',
@@ -355,6 +407,9 @@ test("landmines rules the preset leaves off report nothing", () => {
     'vi.stubGlobal("fetch", stub);',
     'test("retried", { retry: 2 }, () => { expect(stub()).toBe(1); });',
     'test("slow", () => { expect(stub()).toBe(1); }, 60_000);',
+    "// A plain comment no-comments would flag.",
+    "const controller = new AbortController();",
+    'test("aborts", () => { controller.abort(); });',
     "",
   ].join("\n");
   const diagnostics = lint({

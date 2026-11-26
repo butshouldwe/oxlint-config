@@ -47,7 +47,7 @@ with tempfile.TemporaryDirectory(prefix="pack-", dir=os.environ.get("TMPDIR", RO
         archive.extractall(package)
     package = package / "package"
     manifest = json.loads((package / "package.json").read_text())
-    require(manifest["version"] == "0.2.1", "version must be 0.2.1")
+    require(manifest["version"] == "0.3.0", "version must be 0.3.0")
     require(manifest.get("license") == "MIT", "license must be MIT")
     require(manifest["repository"] == {
         "type": "git", "url": "git+https://github.com/butshouldwe/oxlint-config.git"
@@ -73,5 +73,5 @@ with tempfile.TemporaryDirectory(prefix="pack-", dir=os.environ.get("TMPDIR", RO
                  "--config", str(config), "--gitleaks-ignore-path", str(tmp / "no-ignores"),
                  "--ignore-gitleaks-allow", cwd=tmp)
     print(result.stderr, end="")
-    print("PASS: five files, public 0.2.1 metadata, MIT LICENSE, no internal references or secrets")
+    print("PASS: five files, public 0.3.0 metadata, MIT LICENSE, no internal references or secrets")
     print("integrity:", report["integrity"])

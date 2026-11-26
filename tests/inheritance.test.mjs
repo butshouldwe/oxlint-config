@@ -62,22 +62,22 @@ function fixture(check) {
   }
 }
 
-// The preset adds four landmines rules and their two plugins to the oracle.
+// The preset adds four landmines rules and its one plugin to the oracle.
 // Take exactly those out of the resolved consumer config and return the rest.
 function withoutLandmines(resolved) {
-  const isLandmines = (name) => name.startsWith("landmines-");
+  const isLandmines = (name) => name.startsWith("landmines");
   const added = Object.fromEntries(
     Object.entries(resolved.rules).filter(([name]) => isLandmines(name)),
   );
   assert.deepEqual(added, {
-    "landmines-structure/package-exports": "deny",
-    "landmines-testing/no-fixed-sleep": "deny",
-    "landmines-testing/no-unsignaled-poll": "deny",
-    "landmines-testing/strict-msw": "deny",
+    "landmines/no-fixed-sleep": "deny",
+    "landmines/no-unsignaled-poll": "deny",
+    "landmines/package-exports": "deny",
+    "landmines/strict-msw": "deny",
   });
   // oxlint prints JS plugins in no fixed order, so compare the names sorted.
   const plugins = resolved.jsPlugins.map((plugin) => plugin.name).filter(isLandmines);
-  assert.deepEqual(plugins.toSorted(), ["landmines-structure", "landmines-testing"]);
+  assert.deepEqual(plugins.toSorted(), ["landmines"]);
   return {
     ...resolved,
     jsPlugins: resolved.jsPlugins.filter((plugin) => !isLandmines(plugin.name)),
@@ -106,10 +106,10 @@ test("shared layer preserves every JS plugin rule and Effect preset in order", (
   assert.deepEqual(shared.rules, {
     "anti-slop/require-readable-spacing": "off",
     "anti-slop/no-module-mocking": "error",
-    "landmines-testing/no-fixed-sleep": "error",
-    "landmines-testing/no-unsignaled-poll": "error",
-    "landmines-testing/strict-msw": "error",
-    "landmines-structure/package-exports": "error",
+    "landmines/no-fixed-sleep": "error",
+    "landmines/no-unsignaled-poll": "error",
+    "landmines/strict-msw": "error",
+    "landmines/package-exports": "error",
   });
   assert.equal("categories" in shared, false, "categories belong to the root");
   assert.equal("options" in shared, false, "options belong to the root");
