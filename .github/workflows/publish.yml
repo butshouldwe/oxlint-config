@@ -90,6 +90,13 @@ jobs:
         with:
           name: npm-release
           path: ${{ runner.temp }}/release/
+      - name: Report the release toolchain
+        run: |
+          npm --version
+          node --version
+          for v in ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN; do
+            if [ -n "${!v:-}" ]; then echo "$v: present"; else echo "$v: MISSING"; fi
+          done
       - name: Publish inspected tarballs with OIDC, then read them anonymously
         env:
           RELEASE_MANIFEST: ${{ needs.build.outputs.manifest }}

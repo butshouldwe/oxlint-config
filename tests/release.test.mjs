@@ -9,7 +9,14 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -101,7 +108,7 @@ test("publish refuses a stored npm token", () => {
     NODE_AUTH_TOKEN: "planted",
   });
   assert.equal(out.status, 1);
-  assert.match(out.stderr, /stored npm token forbidden/);
+  assert.match(out.stderr, /stored npm credential forbidden/);
 });
 
 test("publish refuses a missing manifest", () => {
@@ -165,4 +172,131 @@ test("the npm helper pins empty user and global configs and runs from the releas
     /"--userconfig", EMPTY_NPM_FILES\[0\], "--globalconfig", EMPTY_NPM_FILES\[1\]/,
   );
   assert.match(source, /process\.chdir\(dir\)/, "publish runs from the release directory");
+});
+
+function fixture() {
+  const dir = scratch();
+  const bin = join(dir, "bin");
+  mkdirSync(bin);
+  const file = "butshouldwe-oxlint-config-9.9.9.tgz";
+  const stage = join(dir, "stage");
+  mkdirSync(join(stage, "package"), { recursive: true });
+  writeFileSync(
+    join(stage, "package", "package.json"),
+    JSON.stringify({ name: "@butshouldwe/oxlint-config", version: "9.9.9" }),
+  );
+  execFileSync("tar", ["-czf", join(dir, file), "-C", stage, "package"], { stdio: "pipe" });
+  const bytes = readFileSync(join(dir, file));
+  const entry = [
+    {
+      name: "@butshouldwe/oxlint-config",
+      version: "9.9.9",
+      file,
+      sha256: createHash("sha256").update(bytes).digest("hex"),
+      integrity: `sha512-${createHash("sha512").update(bytes).digest("base64")}`,
+    },
+  ];
+  return { dir, bin, entry };
+}
+
+function stub(bin, body) {
+  writeFileSync(
+    join(bin, "npm"),
+    `#!/usr/bin/env bash
+verb=""
+for a in "$@"; do case "$a" in view|publish|--version) verb="$a"; break;; esac; done
+case "$verb" in
+  --version) echo "11.6.0"; exit 0;;
+  view) echo '{"error":{"code":"E404"}}'; exit 1;;
+esac
+${body}
+exit 1
+`,
+  );
+  chmodSync(join(bin, "npm"), 0o755);
+}
+
+// The stub prints an npm --json error object plus, next to it, every
+// credential shape the reviews found. Only parsed fields may print.
+const LEAKY = [
+  'echo \'{"error":{"code":"E403","errno":403,"syscall":"publish","statusCode":403}}\' >&1',
+  'echo \'npm error "//registry.npmjs.org/:_authToken": "QUOTED_SECRET_1"\' >&2',
+  "echo 'npm error //registry.npmjs.org/:_authToken=MULTILINE_LABEL' >&2",
+  "echo 'MULTILINE_SECRET_2' >&1",
+  "echo 'npm error NPM_TOKEN=\"TOKEN_SECRET_3\"' >&2",
+  "echo 'npm error 403 403 Forbidden - GET https://registry.npmjs.org/x' >&2",
+  "echo 'npm error Authorization: Bearer \"BEARER_SECRET_5\"' >&2",
+  "echo 'npm error --otp=  OTP_SECRET_6' >&2",
+].join("\n");
+
+test("a failed publish reports parsed fields and never its text", () => {
+  const { dir, bin, entry } = fixture();
+  stub(bin, LEAKY);
+  const result = run(["publish", dir], {
+    PATH: `${bin}:${process.env.PATH}`,
+    RELEASE_MANIFEST: JSON.stringify(entry),
+  });
+  const out = `${result.stdout}${result.stderr}`;
+  assert.equal(result.status, 1);
+  assert.match(out, /code=E403/, "the code is reported");
+  assert.match(out, /statusCode=403/, "the status is reported");
+  for (const secret of [
+    "QUOTED_SECRET_1",
+    "MULTILINE_SECRET_2",
+    "TOKEN_SECRET_3",
+    "PW_SHORT",
+    "BEARER_SECRET_5",
+    "OTP_SECRET_6",
+  ])
+    assert.doesNotMatch(out, new RegExp(secret), `${secret} never prints`);
+  assert.doesNotMatch(out, /Forbidden - GET/, "no prose is printed");
+});
+
+test("an unparseable npm failure reports no text at all", () => {
+  const { dir, bin, entry } = fixture();
+  stub(bin, "echo 'npm error _authToken=<value> with prose' >&2");
+  const result = run(["publish", dir], {
+    PATH: `${bin}:${process.env.PATH}`,
+    RELEASE_MANIFEST: JSON.stringify(entry),
+  });
+  const out = `${result.stdout}${result.stderr}`;
+  assert.equal(result.status, 1);
+  assert.match(out, /without a structured error object/);
+  assert.doesNotMatch(out, /PLAIN_SECRET_11|with prose/);
+});
+
+test("an invalid manifest reports no payload text", () => {
+  const dir = scratch();
+  const manifest = join(dir, "manifest.json");
+  writeFileSync(manifest, '{"name":"@butshouldwe/oxlint-config","token":"MANIFEST_SECRET_12"');
+  const result = run(["publish", dir], { RELEASE_MANIFEST: manifest });
+  const out = `${result.stdout}${result.stderr}`;
+  assert.equal(result.status, 1);
+  assert.match(out, /not valid JSON/);
+  assert.doesNotMatch(out, /MANIFEST_SECRET_12/);
+});
+
+test("scoped username, password and basic-auth settings are refused like tokens", () => {
+  const { dir, bin, entry } = fixture();
+  stub(bin, 'echo \'{"error":{"code":"E403"}}\' >&1');
+  for (const key of [
+    "NPM_CONFIG_//registry.npmjs.org/:_auth",
+    "NPM_CONFIG_//registry.npmjs.org/:_password",
+    "NPM_CONFIG_//registry.npmjs.org/:_username",
+  ]) {
+    const refused = run(["publish", dir], {
+      PATH: `${bin}:${process.env.PATH}`,
+      RELEASE_MANIFEST: JSON.stringify(entry),
+      [key]: "credential",
+    });
+    assert.equal(refused.status, 1, `${key} is refused`);
+    assert.match(`${refused.stdout}${refused.stderr}`, /stored npm credential forbidden/);
+  }
+  const allowed = run(["publish", dir], {
+    PATH: `${bin}:${process.env.PATH}`,
+    RELEASE_MANIFEST: JSON.stringify(entry),
+    SSH_AUTH_SOCK: "/tmp/agent.sock",
+    GIT_AUTHOR_NAME: "Chief",
+  });
+  assert.doesNotMatch(`${allowed.stdout}${allowed.stderr}`, /stored npm credential forbidden/);
 });

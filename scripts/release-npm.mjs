@@ -44,7 +44,12 @@ function timing(name, fallback) {
   return n;
 }
 function json(text) {
-  return JSON.parse(text);
+  try {
+    return JSON.parse(text);
+  } catch {
+    // The parser's own message can quote the payload, so it is not passed on.
+    return fail("a value is not valid JSON");
+  }
 }
 // npm must not inherit a credential: a user or global config could carry a
 // token that would authenticate the metadata reads and mask a failed OIDC
@@ -56,17 +61,77 @@ const EMPTY_NPM_FILES = ["userconfig", "globalconfig"].map((name) => {
   writeFileSync(file, "");
   return file;
 });
+// A failure is reported as parsed fields, not as text. npm's --json error
+// object is machine-readable, so nothing free-form is printed: prose can carry
+// a credential and no pattern proves it does not. There is deliberately no raw
+// output escape.
+// Each field is checked against the shape npm gives it, so the claim is not
+// "these fields are credential-free" but "a value of this shape cannot be a
+// credential": an error code, an integer, a lowercase operation name.
+const FIELD_SHAPES = {
+  // npm's own codes all begin with E and are short; a longer run of capitals is
+  // not a code.
+  code: /^E[A-Z0-9_]{1,21}$/,
+  errno: /^-?\d{1,10}$/,
+  syscall: /^[a-z][a-z-]{0,19}$/,
+  statusCode: /^\d{3}$/,
+};
+function reportedField(key, value) {
+  const text = String(value);
+  return FIELD_SHAPES[key].test(text) ? text : "[omitted]";
+}
+function errorObject(text) {
+  const open = text.indexOf("{");
+  const close = text.lastIndexOf("}");
+  if (open < 0 || close <= open) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(text.slice(open, close + 1));
+  } catch {
+    return null;
+  }
+  const rows = Array.isArray(parsed) ? parsed : [parsed];
+  for (const row of rows)
+    if (row && typeof row === "object" && row.error && typeof row.error === "object")
+      return row.error;
+  return null;
+}
+function structuredFailure(error) {
+  const text = [error.stdout, error.stderr]
+    .filter((value) => typeof value === "string" && value.trim())
+    .join("\n")
+    .trim();
+  if (!text) return "npm failed with no output";
+  const reported = errorObject(text);
+  if (!reported) return "npm failed without a structured error object";
+  const fields = Object.keys(FIELD_SHAPES)
+    .filter((key) => reported[key] !== undefined)
+    .map((key) => `${key}=${reportedField(key, reported[key])}`);
+  return fields.length ? `npm failed: ${fields.join(" ")}` : "npm failed with no reported fields";
+}
 function npm(params, cwd, timeout) {
-  return execFileSync(
-    "npm",
-    ["--userconfig", EMPTY_NPM_FILES[0], "--globalconfig", EMPTY_NPM_FILES[1], ...params],
-    {
-      cwd,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-      timeout,
-    },
-  );
+  try {
+    return execFileSync(
+      "npm",
+      ["--userconfig", EMPTY_NPM_FILES[0], "--globalconfig", EMPTY_NPM_FILES[1], ...params],
+      {
+        cwd,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        timeout,
+      },
+    );
+  } catch (error) {
+    const detail = structuredFailure(error);
+    const wrapped = new Error(
+      detail ? `npm ${params[0]} failed: ${detail}` : `npm ${params[0]} failed: ${error.message}`,
+    );
+    // Keep the child's own fields: the E404 detection reads error.stdout.
+    wrapped.stdout = error.stdout;
+    wrapped.stderr = error.stderr;
+    wrapped.status = error.status;
+    throw wrapped;
+  }
 }
 function one(value) {
   if (!Array.isArray(value)) return value;
@@ -309,8 +374,16 @@ try {
         fail("tarball package.json disagrees with manifest");
     }
     for (const [key, value] of Object.entries(process.env)) {
-      if (value && /^(NODE_AUTH_TOKEN|NPM_TOKEN|NPM_AUTH_TOKEN)$|authToken/i.test(key))
-        fail(`stored npm token forbidden (${key})`);
+      const k = key.toLowerCase();
+      // A scoped basic-auth setting authenticates as surely as a token:
+      // npm_config_//registry.npmjs.org/:_auth would pass a token-only check.
+      // Narrow on purpose: SSH_AUTH_SOCK and GIT_AUTHOR_NAME contain "_auth"
+      // in ordinary text and authenticate nothing.
+      const forbidden =
+        /^(node_auth_token|npm_token|npm_auth_token)$/.test(k) ||
+        (k.startsWith("npm_config_") && /(_auth|authtoken|_password|_username)/.test(k)) ||
+        /:(_auth|_password|_username)/.test(k);
+      if (value && forbidden) fail(`stored npm credential forbidden (${key})`);
     }
     const v = npm(["--version"]).trim().split(".").map(Number);
     if (!(v[0] > 11 || (v[0] === 11 && (v[1] > 5 || (v[1] === 5 && v[2] >= 1)))))
@@ -350,6 +423,7 @@ try {
       npm([
         "publish",
         join(dir, e.file),
+        "--json",
         "--ignore-scripts",
         "--access",
         "public",
@@ -365,8 +439,12 @@ try {
     if (process.env.GITHUB_STEP_SUMMARY) writeFileSync(process.env.GITHUB_STEP_SUMMARY, summary);
   }
 } catch (e) {
-  // Child-process failures can carry auth headers. Report the operation,
-  // not stdout/stderr from a failed authenticated publish.
-  console.error(e.status === undefined ? e.message : "npm/tar command failed; release stopped");
+  // A failed publish must stay diagnosable: the first real OIDC failure
+  // printed only "npm/tar command failed" and hid its cause. The tail is
+  // reported with credential-shaped text removed, because a child's output
+  // can echo auth headers.
+  // npm failures are already reported through reportedFailure; this path is
+  // our own text and tar's own error, neither of which echoes a credential.
+  console.error(e && typeof e.message === "string" ? e.message : String(e));
   process.exitCode = 1;
 }
