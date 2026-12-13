@@ -69,3 +69,9 @@ Do not open a public issue for a suspected vulnerability. See
 ## License
 
 Contributions are accepted under the MIT license. See [LICENSE](LICENSE).
+There is no CLA and no DCO: inbound equals outbound.
+
+## AI-assisted contributions
+
+AI-assisted contributions are welcome. Disclose the assistance in the pull
+request template, and you own the change.
