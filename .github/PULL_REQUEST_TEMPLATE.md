@@ -11,9 +11,11 @@
 ## AI assistance
 
 <!-- Check the box if you used AI assistance. You still own the change. -->
+
 - [ ] I used AI assistance for this pull request.
 
 ---
+
 ## Reviewer checklist
 
 - [ ] CI green, with no skipped tests
