@@ -1,0 +1,42 @@
+name: Verify
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+      - uses: pnpm/action-setup@d9184bf108216479bc5a137cc391f4d7b14c870b # v6.1.0
+        with:
+          version: 12.6.0
+      - name: Install check tools
+        run: |
+          bash scripts/install-check-tools.sh
+          echo "$PWD/.tools" >> "$GITHUB_PATH"
+      - name: Install pinned toolchain
+        run: pnpm install --frozen-lockfile
+      - name: Tests
+        run: pnpm test
+      - name: Consumer typecheck
+        run: pnpm typecheck
+      - name: Syntax check
+        run: pnpm lint
+      - name: Format check
+        run: pnpm format:check
+      - name: Publish checks
+        run: pnpm publish:check
