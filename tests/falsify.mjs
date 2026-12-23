@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -50,10 +50,34 @@ const cases = [
   ],
   [
     "package.json",
-    '"peerDependencies": {\n    "@effect/tsgo": "0.70.0",\n    "oxlint": "1.94.0"',
-    '"peerDependencies": {\n    "@effect/tsgo": "0.70.0",\n    "oxlint": "^1.94.0"',
+    '"peerDependencies": {\n    "@effect/tsgo": "0.79.0",\n    "oxlint": "1.98.0"',
+    '"peerDependencies": {\n    "@effect/tsgo": "0.79.0",\n    "oxlint": "^1.98.0"',
     "toolchain peers and upstream oracle stay pinned",
   ],
+  ...["oxlint-tsgolint", "tsrs"].map((backend) => [
+    "package.json",
+    `"${backend}": {\n      "optional": true`,
+    `"${backend}": {\n      "optional": false`,
+    "either type-aware backend can be left out of a consumer install",
+  ]),
+  [
+    "README.md",
+    "pnpm exec effect-tsgo patch --oxlint --tsrs",
+    "pnpm exec effect-tsgo patch --oxlint",
+    "README installs pin the manifest versions and exactly one backend each",
+  ],
+  ...["oxlint-tsgolint@7.1.2000", "tsrs@7.1.0"].map((backend) => [
+    "README.md",
+    `${backend} ultracite@8.0.1 typescript@7.0.2`,
+    `${backend} ultracite@8.0.1`,
+    "README installs pin the manifest versions and exactly one backend each",
+  ]),
+  ...["oxlint-tsgolint", "tsrs"].map((backend) => [
+    "package.json",
+    '  "peerDependencies": {',
+    `  "optionalDependencies": { "${backend}": "0.0.0" },\n  "peerDependencies": {`,
+    "either type-aware backend can be left out of a consumer install",
+  ]),
   [
     "index.js",
     '"anti-slop/no-module-mocking": "error"',
@@ -113,7 +137,7 @@ function suite() {
 function green() {
   const result = suite();
   assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.match(result.stdout, /# pass 8\n/);
+  assert.match(result.stdout, /# pass 10\n/);
 }
 
 // pnpm hardlinks node_modules files to its global store, so an in-place write
@@ -127,27 +151,123 @@ function replace(path, bytes) {
   assert.notEqual(statSync(path).ino, original, `${path} must not be written in place`);
 }
 
-green();
-for (const [relative, before, after, name] of cases) {
-  const path = join(root, relative);
+// Apply one mutant, run the check, and put the file back however the run ends.
+function withMutation(path, bytes, run) {
   const snapshot = readFileSync(path);
-  const source = snapshot.toString();
-  assert.equal(source.split(before).length, 2, `mutation anchor must be unique: ${relative}`);
   try {
-    replace(path, source.replace(before, after));
-    const result = suite();
-    assert.equal(result.status, 1, result.stdout + result.stderr);
-    const failures = result.stdout.split("\n").filter((line) => /^not ok \d+ - /.test(line));
-    assert.ok(
-      failures.some((line) => line.endsWith(name)),
-      result.stdout,
-    );
-    console.log(`DETECTED ${relative}: ${before} -> ${after || "(removed)"}`);
-    console.log(`  caught by: ${name}`);
+    replace(path, bytes);
+    return run();
   } finally {
     replace(path, snapshot);
     assert.deepEqual(readFileSync(path), snapshot);
   }
+}
+
+// A mutant is detected when the run exits 1 and names the test that caught it.
+function assertCaught(result, name) {
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  const failures = result.stdout.split("\n").filter((line) => /^not ok \d+ - /.test(line));
+  assert.ok(
+    failures.some((line) => line.endsWith(name)),
+    result.stdout,
+  );
+}
+
+// The three scoped isolation rules are load-bearing too: drop one from the
+// preset's `overrides` entry and the test that reports its shapes must fail.
+const isolationTest = "isolation rules report each documented test-file shape and accept the rest";
+const scopeTest = "the isolation override keeps a consumer's source clean";
+const readmeTableTest = "the README table names every isolation fixture with its rule and verdict";
+
+function isolationSuite(pattern) {
+  return spawnSync(
+    process.execPath,
+    ["--test", "--test-reporter=tap", `--test-name-pattern=${pattern}`, "tests/landmines.test.mjs"],
+    { cwd: root, encoding: "utf8", timeout: 120_000, maxBuffer: 16 * 1024 * 1024 },
+  );
+}
+
+function isolationGreen(name) {
+  const result = isolationSuite(name);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+}
+
+// `--red` runs the scope mutant alone and exits with the mutated suite's
+// status, so a reviewer can watch the guard fail. The tree is restored first.
+if (process.argv.includes("--red")) {
+  const path = join(root, "index.js");
+  const lines = readFileSync(path, "utf8").split("\n");
+  const start = lines.indexOf("  overrides: [");
+  assert.notEqual(start, -1, "index.js has no overrides entry");
+  let end = start + 1;
+  while (end < lines.length && lines[end] !== "  ],") end += 1;
+  assert.ok(end < lines.length, "the overrides entry is unterminated");
+  const broken = [...lines.slice(0, start), ...lines.slice(end + 1)].join("\n");
+  const result = withMutation(path, broken, () => isolationSuite(scopeTest));
+  writeSync(1, result.stdout);
+  writeSync(2, result.stderr);
+  process.exitCode = result.status;
+  process.exit();
+}
+
+green();
+for (const [relative, before, after, name] of cases) {
+  const path = join(root, relative);
+  const source = readFileSync(path, "utf8");
+  assert.equal(source.split(before).length, 2, `mutation anchor must be unique: ${relative}`);
+  assertCaught(
+    withMutation(path, source.replace(before, after), () => suite()),
+    name,
+  );
+  console.log(`DETECTED ${relative}: ${before} -> ${after || "(removed)"}`);
+  console.log(`  caught by: ${name}`);
   green();
 }
 console.log(`PASS: ${cases.length} mutations detected; restored baseline passes after each`);
+
+const baseline = isolationSuite(isolationTest);
+assert.equal(baseline.status, 0, baseline.stdout + baseline.stderr);
+
+for (const rule of [
+  "landmines/no-elapsed-time-bound",
+  "landmines/no-imported-mutation",
+  "landmines/no-shared-signal",
+]) {
+  const path = join(root, "index.js");
+  const source = readFileSync(path, "utf8");
+  const anchor = `        "${rule}": "error",\n`;
+  assert.equal(source.split(anchor).length, 2, `mutation anchor must be unique: ${rule}`);
+  assertCaught(
+    withMutation(path, source.replace(anchor, ""), () => isolationSuite(isolationTest)),
+    isolationTest,
+  );
+  console.log(`DETECTED index.js: ${rule} -> (removed from the overrides entry)`);
+  console.log(`  caught by: ${isolationTest}`);
+  isolationGreen(isolationTest);
+}
+console.log("PASS: 3 isolation mutations detected; restored baseline passes after each");
+
+// Deleting one documented example turns the README-table test red from either
+// side: a row lives in the README table and in a fixture here, and the test
+// compares the two lists.
+function deleteLine(relative, prefix) {
+  const path = join(root, relative);
+  const lines = readFileSync(path, "utf8").split("\n");
+  const kept = lines.filter((line) => !line.startsWith(prefix));
+  assert.equal(lines.length - kept.length, 1, `line anchor must match once: ${prefix}`);
+  assertCaught(
+    withMutation(path, kept.join("\n"), () => isolationSuite(readmeTableTest)),
+    readmeTableTest,
+  );
+  console.log(`DETECTED ${relative}: ${prefix} -> (line removed)`);
+  console.log(`  caught by: ${readmeTableTest}`);
+  isolationGreen(readmeTableTest);
+}
+
+for (const [relative, prefix] of [
+  ["README.md", "| `mutation-delete`"],
+  ["tests/landmines.test.mjs", '        ["mutation-delete",'],
+]) {
+  deleteLine(relative, prefix);
+}
+console.log("PASS: 2 documented-example deletions detected; restored baseline passes after each");

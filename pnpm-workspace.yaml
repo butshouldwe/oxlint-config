@@ -1,0 +1,4 @@
+# By default pnpm also installs this package's own optional peers. That puts tsrs
+# next to oxlint-tsgolint, and oxlint then runs the tsrs that `prepare` does not
+# patch. Every peer this repo uses is already pinned in devDependencies.
+autoInstallPeers: false

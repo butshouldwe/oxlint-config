@@ -5,9 +5,11 @@ Thanks for wanting to improve this config. Two rules up front:
 1. **The checks are the contract.** Every check below passes before a change
    lands. A check you did not run is not a pass.
 2. **The toolchain pins are exact.** The peer versions of oxlint, Ultracite,
-   `@effect/tsgo` and `oxlint-tsgolint` are pinned, and a test compares the
-   complete resolved config. A version bump or a rule change that moves any
-   rule or severity fails that test until you update it on purpose.
+   `@effect/tsgo`, `oxlint-tsgolint` and `tsrs` are pinned, and a test compares
+   the complete resolved config. A change to the number of rules, or to a rule
+   the tests name, fails until you update it on purpose. A severity that moves
+   upstream can pass, so compare `oxlint --print-config` before and after a
+   version bump.
 
 ## Set up
 

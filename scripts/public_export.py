@@ -579,13 +579,21 @@ def parse_excludes(text):
     return result
 
 
+class SubprocessEnv(dict):
+    """Environment mapping whose repr/str reveal only the entry count."""
+    def __repr__(self):
+        return f"<SubprocessEnv: {len(self)} entries>"
+
+    __str__ = __repr__
+
+
 def run_git(args, cwd=None, isolated=False):
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     if isolated:
         env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
                    GIT_ATTR_NOSYSTEM="1", GIT_CONFIG_COUNT="1",
                    GIT_CONFIG_KEY_0="core.attributesFile", GIT_CONFIG_VALUE_0=os.devnull)
-    result = subprocess.run(["git", *args], cwd=cwd, capture_output=True, check=False, env=env)
+    result = subprocess.run(["git", *args], cwd=cwd, capture_output=True, check=False, env=SubprocessEnv(env))
     if result.stderr:
         if show_paths():
             sys.stderr.write(os.fsdecode(result.stderr))
@@ -677,7 +685,7 @@ def gitleaks_scan(target):
             [binary, "dir", str(root), "--config", str(config), "--gitleaks-ignore-path", str(ignore),
              "--ignore-gitleaks-allow", "--redact", "--no-banner", "--exit-code", "3",
              "--report-format", "json", "--report-path", str(report)],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, env=env)
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, env=SubprocessEnv(env))
         if result.returncode not in (0, 3):
             raise PolicyError(f"gitleaks failed to run (exit {result.returncode})")
         try:
