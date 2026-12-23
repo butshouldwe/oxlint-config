@@ -7,7 +7,7 @@ import { test } from "node:test";
 import shared from "@butshouldwe/oxlint-config";
 
 // bsw-vitest 1.1.0 bans vi.mock and vi.doMock. Ultracite's anti-slop plugin
-// owns the rule; oxlint 1.94 lists it in --print-config, but only a real
+// owns the rule; oxlint 1.98 lists it in --print-config, but only a real
 // lint run can prove it fires.
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const oxlint = join(root, "node_modules/.bin/oxlint");

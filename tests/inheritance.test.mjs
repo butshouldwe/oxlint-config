@@ -16,16 +16,61 @@ const baseline = join(root, "tests/fixtures/baseline.config.ts");
 test("toolchain peers and upstream oracle stay pinned", () => {
   const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
   assert.deepEqual(manifest.peerDependencies, {
-    "@effect/tsgo": "0.70.0",
-    oxlint: "1.94.0",
-    "oxlint-tsgolint": "7.0.2007",
+    "@effect/tsgo": "0.79.0",
+    oxlint: "1.98.0",
+    "oxlint-tsgolint": "7.1.2000",
+    tsrs: "7.1.0",
     ultracite: "8.0.1",
   });
+  // oxlint runs an installed tsrs ahead of oxlint-tsgolint, and `prepare` here
+  // patches only the latter, so with tsrs installed every lint below fails.
+  const { tsrs: _tsrs, ...installed } = manifest.peerDependencies;
+  for (const [name, version] of Object.entries(installed)) {
+    assert.equal(manifest.devDependencies[name], version, `producer and peer pins differ: ${name}`);
+  }
+  assert.equal(manifest.devDependencies.tsrs, undefined, "this repo lints on oxlint-tsgolint");
   assert.equal(
     createHash("sha256").update(readFileSync(baseline)).digest("hex"),
     "a5193b7367179ad09f5f773e41588a92dd1342225cb176c0adf9cebc2380f9e7",
     "baseline fixture bytes must stay pinned",
   );
+});
+
+// R2: a required backend peer is installed next to the one a consumer chose,
+// because pnpm installs missing required peers on its own.
+test("either type-aware backend can be left out of a consumer install", () => {
+  const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+  assert.deepEqual(manifest.peerDependenciesMeta, {
+    "oxlint-tsgolint": { optional: true },
+    tsrs: { optional: true },
+  });
+  for (const backend of Object.keys(manifest.peerDependenciesMeta)) {
+    assert.ok(manifest.peerDependencies[backend], `optional backend has no peer pin: ${backend}`);
+    for (const field of ["dependencies", "optionalDependencies"]) {
+      assert.equal(manifest[field]?.[backend], undefined, `${backend} is in ${field}`);
+    }
+  }
+});
+
+test("README installs pin the manifest versions and exactly one backend each", () => {
+  const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+  const readme = readFileSync(join(root, "README.md"), "utf8");
+  const { "oxlint-tsgolint": tsgolint, tsrs, ...common } = manifest.peerDependencies;
+  // The patch command exits 1 when it finds no native TypeScript.
+  const { typescript } = manifest.devDependencies;
+  const install = (backend, patch) => {
+    const pins = { [manifest.name]: manifest.version, ...common, ...backend, typescript };
+    const packages = Object.entries(pins).map(([name, version]) => `${name}@${version}`);
+    return [packages.toSorted(), `pnpm exec ${patch}`];
+  };
+  const blocks = [...readme.matchAll(/```sh\n(pnpm add -D [\s\S]*?)\n```/g)].map(([, block]) => {
+    const [add, ...rest] = block.replaceAll("\\\n", " ").split("\n");
+    return [add.split(/\s+/).slice(3).toSorted(), ...rest];
+  });
+  assert.deepEqual(blocks, [
+    install({ "oxlint-tsgolint": tsgolint }, "effect-tsgo patch --oxlint"),
+    install({ tsrs }, "effect-tsgo patch --oxlint --tsrs"),
+  ]);
 });
 
 function run(cwd, config, args) {
@@ -64,6 +109,9 @@ function fixture(check) {
 
 // The preset adds four landmines rules and its one plugin to the oracle.
 // Take exactly those out of the resolved consumer config and return the rest.
+// `--print-config` prints the test-isolation override but does not resolve it
+// into `rules`, so the override is asserted here and proved by linting in
+// tests/landmines.test.mjs.
 function withoutLandmines(resolved) {
   const isLandmines = (name) => name.startsWith("landmines");
   const added = Object.fromEntries(
@@ -75,11 +123,27 @@ function withoutLandmines(resolved) {
     "landmines/package-exports": "deny",
     "landmines/strict-msw": "deny",
   });
+  assert.deepEqual(
+    resolved.overrides.map(({ files, rules }) => ({ files, rules })),
+    [
+      {
+        files: ["test", "spec", "e2e", "fixture", "test-utils"].map(
+          (name) => `**/*.${name}.{ts,tsx,js,jsx,mts,cts,mjs,cjs}`,
+        ),
+        rules: {
+          "landmines/no-elapsed-time-bound": "deny",
+          "landmines/no-imported-mutation": "deny",
+          "landmines/no-shared-signal": "deny",
+        },
+      },
+    ],
+  );
   // oxlint prints JS plugins in no fixed order, so compare the names sorted.
   const plugins = resolved.jsPlugins.map((plugin) => plugin.name).filter(isLandmines);
   assert.deepEqual(plugins.toSorted(), ["landmines"]);
+  const { overrides: _overrides, ...rest } = resolved;
   return {
-    ...resolved,
+    ...rest,
     jsPlugins: resolved.jsPlugins.filter((plugin) => !isLandmines(plugin.name)),
     rules: Object.fromEntries(
       Object.entries(resolved.rules).filter(([name]) => !isLandmines(name)),
@@ -97,7 +161,12 @@ test("README consumer resolves like the baseline plus the four landmines rules",
     assert.deepEqual(withoutLandmines(resolved), JSON.parse(original.stdout));
     assert.equal(resolved.options.typeAware, true);
     assert.equal(resolved.options.typeCheck, true);
-    assert.equal(Object.keys(resolved.rules).length, 258);
+    assert.equal(Object.keys(resolved.rules).length, 263);
+    assert.equal(resolved.rules["effecttsgo/promise-all-in-effect"], "warn");
+    assert.equal(resolved.rules["effecttsgo/promise-race-in-effect"], "warn");
+    assert.equal(resolved.rules["effecttsgo/empty-schema-struct-in-tool"], "warn");
+    assert.equal(resolved.rules["effecttsgo/prefer-effect-number"], "warn");
+    assert.equal(resolved.rules["typescript/no-unsafe-class-instance-assignment"], "deny");
   });
 });
 

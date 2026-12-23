@@ -7,7 +7,7 @@ import { test } from "node:test";
 import shared from "@butshouldwe/oxlint-config";
 
 // Fleet test policy: no real sleep where a fake clock or an event works.
-// @interfere/landmines owns the rules; oxlint 1.94 lists them in
+// @interfere/landmines owns the rules; oxlint 1.98 lists them in
 // --print-config, but only a real lint run can prove which of them fire.
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const oxlint = join(root, "node_modules/.bin/oxlint");
@@ -79,8 +79,10 @@ function flaggedLines(rows) {
 
 // `support` files are written beside the linted files but not linted.
 // `configure` edits the README consumer config before the run.
-function lint(files, support = {}, configure = (config) => config) {
-  const dir = mkdtempSync(join(root, "tests/.work-"));
+// `base` must name the work directory: a path under `tests/` is a test file to
+// the landmines rules, so the scoping fixtures need a directory outside it.
+function lint(files, support = {}, configure = (config) => config, base = "tests/.work-") {
+  const dir = mkdtempSync(join(root, base));
   try {
     const readme = readFileSync(join(root, "README.md"), "utf8");
     const snippet = readme.match(/```ts\n([\s\S]*?)\n```/);
@@ -397,9 +399,9 @@ test("a consumer allowance covers exactly its count and fails when the file impr
   );
 });
 
-// The one `landmines` plugin holds 34 rules; the preset pins four. The rest
-// report nothing on shapes they would flag: fakes the fleet policy allows,
-// retries, raised timeouts, plain comments and a shared AbortController.
+// The one `landmines` plugin holds 34 rules; the preset pins four everywhere
+// and three more in test files. The rest report nothing on shapes they would
+// flag: fakes the fleet policy allows, retries, raised timeouts and comments.
 test("landmines rules the preset leaves off report nothing", () => {
   const off = [
     'import { expect, test, vi } from "vitest";',
@@ -408,8 +410,6 @@ test("landmines rules the preset leaves off report nothing", () => {
     'test("retried", { retry: 2 }, () => { expect(stub()).toBe(1); });',
     'test("slow", () => { expect(stub()).toBe(1); }, 60_000);',
     "// A plain comment no-comments would flag.",
-    "const controller = new AbortController();",
-    'test("aborts", () => { controller.abort(); });',
     "",
   ].join("\n");
   const diagnostics = lint({
@@ -418,4 +418,346 @@ test("landmines rules the preset leaves off report nothing", () => {
     "left-off.spec.ts": 'import { test } from "vitest";\ntest("named", () => {});\n',
   });
   assert.deepEqual(landminesCodes(diagnostics), []);
+});
+
+// --- Test-isolation guards: three rules, on in test files only ---
+
+// The preset turns these on through one `overrides` entry, so a consumer's
+// source keeps its module-scope signals and controllers. --print-config
+// ignores overrides, so only a real lint run proves the scope. Every shape
+// below is one row in the README table, and the last test compares the two:
+// an example cannot be deleted from one side alone.
+const scopedRules = {
+  "landmines/no-elapsed-time-bound": "error",
+  "landmines/no-imported-mutation": "error",
+  "landmines/no-shared-signal": "error",
+};
+const scopedCode = (rule) => rule.replace("landmines/", "landmines(") + ")";
+
+const support = {
+  "state.ts":
+    'export const env: { X: string; Y: string; nested: { Y: string } } = { X: "", Y: "", nested: { Y: "" } };\nexport const config: { flag?: boolean } = {};\n',
+};
+
+// A module-scope signal and a module-scope controller beside a local `test`
+// predicate: the two shapes a consumer's source may keep.
+const production = [
+  "export const deadline = AbortSignal.timeout(500);",
+  "const controller = new AbortController();",
+  "const test = (value: number) => value > 0;",
+  "export const positive = test(1);",
+];
+
+const isolation = {
+  "landmines/no-elapsed-time-bound": {
+    "elapsed.test.ts": {
+      header: ['import { expect, test, vi } from "vitest";'],
+      rows: [
+        [
+          "elapsed-bound",
+          true,
+          'test("bound", () => { const start = Date.now(); expect(Date.now() - start).toBeLessThan(100); });',
+        ],
+        [
+          "elapsed-or-equal",
+          true,
+          'test("or-equal", () => { const start = performance.now(); expect(performance.now() - start).toBeLessThanOrEqual(5); });',
+        ],
+        [
+          "elapsed-alias",
+          true,
+          'test("alias", () => { const start = Date.now(); const elapsed = Date.now() - start; expect(elapsed).toBeLessThan(100); });',
+        ],
+        [
+          "elapsed-negated",
+          true,
+          'test("negated", () => { const start = Date.now(); expect(Date.now() - start).not.toBeGreaterThan(100); });',
+        ],
+        [
+          "elapsed-difference",
+          false,
+          'test("difference", () => { const start = Date.now(); expect(Date.now() - start).toBe(0); });',
+        ],
+        [
+          "elapsed-reading",
+          false,
+          'test("reading", () => { expect(Date.now()).toBeLessThan(100); });',
+        ],
+        [
+          "elapsed-fake-timers",
+          false,
+          'test("fake", () => { vi.useFakeTimers(); const start = Date.now(); expect(Date.now() - start).toBeLessThan(1); });',
+        ],
+        [
+          "elapsed-sibling",
+          true,
+          'test("sibling", () => { const start = Date.now(); expect(Date.now() - start).toBeLessThan(1); });',
+        ],
+      ],
+    },
+    "elapsed.fixture.ts": {
+      header: ['import { expect, test } from "vitest";'],
+      rows: [
+        [
+          "elapsed-other-name",
+          false,
+          'test("named", () => { const start = Date.now(); expect(Date.now() - start).toBeLessThan(100); });',
+        ],
+      ],
+    },
+  },
+  "landmines/no-imported-mutation": {
+    "mutation.test.ts": {
+      header: [
+        'import { expect, test } from "vitest";',
+        'import { config, env } from "./state.js";',
+      ],
+      rows: [
+        [
+          "mutation-assign",
+          true,
+          'test("assign", () => { env.X = "1"; expect(env.X).toBe("1"); });',
+        ],
+        [
+          "mutation-nested",
+          true,
+          'test("nested", () => { env.nested.Y = "2"; expect(env.nested.Y).toBe("2"); });',
+        ],
+        [
+          "mutation-object-assign",
+          true,
+          'test("object-assign", () => { Object.assign(env, { X: "1" }); expect(env.X).toBe("1"); });',
+        ],
+        [
+          "mutation-define",
+          true,
+          'test("define", () => { Object.defineProperty(config, "flag", { value: true }); });',
+        ],
+        [
+          "mutation-reflect-delete",
+          true,
+          'test("reflect-delete", () => { Reflect.deleteProperty(config, "flag"); });',
+        ],
+        ["mutation-delete", true, 'test("delete", () => { delete config.flag; });'],
+        [
+          "mutation-local",
+          false,
+          'test("local", () => { const local = { X: "" }; local.X = "1"; expect(local.X).toBe("1"); });',
+        ],
+        ["mutation-read", false, 'test("read", () => { expect(env.X).toBe("1"); });'],
+      ],
+    },
+    "mutation.e2e.ts": {
+      header: ['import { expect, test } from "vitest";', 'import { env } from "./state.js";'],
+      rows: [
+        [
+          "mutation-other-name",
+          false,
+          'test("e2e", () => { env.X = "1"; expect(env.X).toBe("1"); });',
+        ],
+      ],
+    },
+  },
+  "landmines/no-shared-signal": {
+    "signal.test.ts": {
+      header: ['import { beforeEach, describe, expect, test } from "vitest";'],
+      rows: [
+        ["signal-timeout", true, "const deadline = AbortSignal.timeout(500);"],
+        ["signal-controller", true, "const controller = new AbortController();"],
+        [
+          "signal-suite-timeout",
+          true,
+          'describe("suite", () => { const suiteDeadline = AbortSignal.timeout(100); expect(suiteDeadline.aborted).toBe(false); });',
+        ],
+        [
+          "signal-suite-controller",
+          true,
+          'describe("suite-controller", () => { const suiteController = new AbortController(); expect(suiteController.signal.aborted).toBe(false); });',
+        ],
+        [
+          "signal-in-test",
+          false,
+          'test("fresh", () => { const signal = AbortSignal.timeout(100); const own = new AbortController(); expect(signal.aborted).toBe(false); expect(own.signal.aborted).toBe(false); });',
+        ],
+        [
+          "signal-in-hook",
+          false,
+          "beforeEach(() => { const perTest = new AbortController(); expect(perTest.signal.aborted).toBe(false); });",
+        ],
+      ],
+    },
+    "signal-untested.fixture.ts": {
+      header: [],
+      rows: [["signal-untested", false, "const untested = new AbortController();"]],
+    },
+    "src/production.ts": {
+      header: [],
+      rows: [
+        ["source-deadline", false, production[0]],
+        ["source-controller", false, production[1]],
+      ],
+      tail: production.slice(2),
+    },
+    "tests/production.ts": {
+      header: [],
+      rows: [
+        ["directory-deadline", false, production[0]],
+        ["directory-controller", false, production[1]],
+      ],
+      tail: production.slice(2),
+    },
+  },
+};
+
+function fixtureSource(spec) {
+  return [...spec.header, ...spec.rows.map(([, , text]) => text), ...(spec.tail ?? []), ""].join(
+    "\n",
+  );
+}
+
+function expectedLines(spec) {
+  return spec.rows.flatMap(([, reported], index) =>
+    reported ? [spec.header.length + index + 1] : [],
+  );
+}
+
+function fixtureFiles() {
+  const files = {};
+  for (const byFile of Object.values(isolation)) {
+    for (const [name, spec] of Object.entries(byFile)) files[name] = fixtureSource(spec);
+  }
+  return files;
+}
+
+// Removing the `overrides` entry means the same rules applied to every linted
+// file, so the control below hoists exactly what the preset scopes to the
+// README config's top level.
+function hoist(config) {
+  const anchor = "extends: [shared],";
+  assert.equal(config.split(anchor).length, 2, "README config must extend the preset once");
+  assert.equal(config.includes("rules:"), false, "README config must not set rules of its own");
+  const rules = Object.fromEntries(
+    (shared.overrides ?? []).flatMap(({ rules: scoped }) => Object.entries(scoped)),
+  );
+  return config.replace(anchor, `${anchor}\n  rules: ${JSON.stringify(rules)},`);
+}
+
+test("the preset turns the three isolation rules on for test names only", () => {
+  const files = ["test", "spec", "e2e", "fixture", "test-utils"].map(
+    (name) => `**/*.${name}.{ts,tsx,js,jsx,mts,cts,mjs,cjs}`,
+  );
+  assert.deepEqual(shared.overrides, [{ files, rules: scopedRules }]);
+});
+
+// R2: consumers read these diagnostics, so each documented shape is one row.
+test("isolation rules report each documented test-file shape and accept the rest", () => {
+  const diagnostics = lint(fixtureFiles(), support, (config) => config, ".work-");
+  for (const [rule, byFile] of Object.entries(isolation)) {
+    for (const [name, spec] of Object.entries(byFile)) {
+      assert.deepEqual(
+        lines(diagnostics, name, scopedCode(rule), /./),
+        expectedLines(spec),
+        `${name}: ${rule}`,
+      );
+    }
+  }
+  assert.deepEqual(
+    landminesCodes(diagnostics).toSorted(),
+    Object.keys(scopedRules).map(scopedCode).toSorted(),
+  );
+});
+
+// The Class B control: identical bytes in `src/` and in `tests/` are clean
+// under the preset, and the `tests/` copy reports once the override's rules
+// apply everywhere. `no-shared-signal` reads the absolute path, so a checkout
+// under a test-named directory makes the rules report on the `src/` copy too;
+// the preset's scope is this repository's claim, and the clean run proves it.
+test("the isolation override keeps a consumer's source clean", () => {
+  const signal = isolation["landmines/no-shared-signal"];
+  const files = {
+    "src/production.ts": fixtureSource(signal["src/production.ts"]),
+    "tests/production.ts": fixtureSource(signal["tests/production.ts"]),
+  };
+  const clean = lint(files, support, (config) => config, ".work-");
+  assert.deepEqual(landminesCodes(clean), []);
+  const hoisted = lint(files, support, hoist, ".work-");
+  assert.deepEqual(
+    lines(hoisted, "tests/production.ts", scopedCode("landmines/no-shared-signal"), /./),
+    [1, 2],
+    "a tests-directory file reports once the rules apply everywhere",
+  );
+});
+
+// R2: the census left four mutations in one consumer file. The allow map has
+// to sit in the consumer's own overrides entry; a top-level restatement is
+// applied before this preset's override, which reports the rows again.
+test("an isolation allowlist goes in the consumer's own overrides", () => {
+  const file = [
+    'import { test } from "vitest";',
+    'import { env } from "./state.js";',
+    'test("first", () => { env.X = "1"; });',
+    'test("second", () => { env.Y = "2"; });',
+    "",
+  ].join("\n");
+  const rule = '"landmines/no-imported-mutation": ["error", { allow: { "allow.test.ts": 2 } }]';
+  const addRules = (config) => {
+    const anchor = "extends: [shared],";
+    assert.equal(config.split(anchor).length, 2, "README config must extend the preset once");
+    return config.replace(anchor, `${anchor}\n  rules: { ${rule} },`);
+  };
+  const addOverrides = (config) => {
+    const anchor = "extends: [shared],";
+    assert.equal(config.split(anchor).length, 2, "README config must extend the preset once");
+    return config.replace(
+      anchor,
+      `${anchor}\n  overrides: [{ files: ["**/*.test.ts"], rules: { ${rule} } }],`,
+    );
+  };
+  const code = scopedCode("landmines/no-imported-mutation");
+  const files = { "allow.test.ts": file };
+  assert.deepEqual(
+    lines(lint(files, support, addRules, ".work-"), "allow.test.ts", code, /./),
+    [3, 4],
+  );
+  assert.deepEqual(
+    lines(lint(files, support, addOverrides, ".work-"), "allow.test.ts", code, /./),
+    [],
+  );
+});
+
+// The README documents the preset by fixture name. Deleting or renaming a row
+// in either the README or this file fails here, so no example can go unpinned.
+test("the README table names every isolation fixture with its rule and verdict", () => {
+  const documented = [];
+  for (const [rule, byFile] of Object.entries(isolation)) {
+    for (const spec of Object.values(byFile)) {
+      for (const [name, reported] of spec.rows) {
+        documented.push(`${name} | ${rule} | ${reported ? "reports" : "accepts"}`);
+      }
+    }
+  }
+  documented.push(
+    "allow-top-level | landmines/no-imported-mutation | reports",
+    "allow-override | landmines/no-imported-mutation | accepts",
+  );
+  const section = readFileSync(join(root, "README.md"), "utf8")
+    .split("## Test-isolation guards")[1]
+    ?.split("\n## ")[0];
+  assert.ok(section, "README must have a Test-isolation guards section");
+  const rows = section
+    .split("\n")
+    .filter((line) => line.startsWith("| `"))
+    .map((line) =>
+      line
+        .split("|")
+        .slice(1, -1)
+        .map((cell) => cell.trim().replaceAll("`", "")),
+    );
+  for (const [fixture, , shape] of rows) {
+    assert.ok(shape.length > 0, `README row ${fixture} needs a shape`);
+  }
+  assert.deepEqual(
+    rows.map(([fixture, rule, , verdict]) => `${fixture} | ${rule} | ${verdict}`),
+    documented,
+  );
 });
